@@ -36,3 +36,4 @@ Open **Direct → Settings (gear icon) → Permissions** to grant:
 3. **Microphone & Speech Recognition** (required for `⌃Space` voice commands)
 # direct
 # direct
+# direct
