@@ -17,6 +17,8 @@ final class AgentController: ObservableObject {
     @Published var annotations: [ScreenAnnotation] = []
 
     @Published var promptText: String = ""
+    @Published var hudDraftText: String = ""
+    @Published var showHUDTextInput: Bool = false
     @Published var activeGoal: String = ""
     @Published var steeringNotes: [String] = []
     @Published var isRunning: Bool = false
@@ -24,6 +26,8 @@ final class AgentController: ObservableObject {
     @Published var onScreenReplyText: String = ""
     @Published var liveFramesCaptured: Int = 0
     @Published var elapsedSeconds: Int = 0
+    @Published var budgetWarningShown: Bool = false
+    @Published var conversationTurns: [ConversationTurn] = []
     @Published var steps: [StepLogEntry] = []
     @Published var pendingConfirmation: PendingConfirmation? = nil
     @Published var frameStatus: FrameStatusInfo = FrameStatusInfo()
@@ -32,12 +36,18 @@ final class AgentController: ObservableObject {
     @Published var runningApps: [RunningAppOption] = []
     @Published var isFetchingModels: Bool = false
     @Published var dropPulsePhase: Bool = false
+    @Published var recentClocks: [SixClocksRecord] = []
 
     let permissions = PermissionsManager()
     let voice = VoiceController()
+    let understanding = InputUnderstandingEngine()
     var onBeforeDriveAction: (() -> Void)?
+    var onHUDTextInputChanged: ((Bool) -> Void)?
 
     private var continuousVoiceSessionActive: Bool = false
+    private var currentIntentHint: String = ""
+    private var lastScreenContextTerms: [String] = []
+    private var lastExecutedAction: AgentAction? = nil
     private let capture = ScreenAndAXCapture()
     private let executor = ActionExecutor()
     private let llm = LLMClient()
@@ -53,6 +63,8 @@ final class AgentController: ObservableObject {
     private var lastAgentMousePosition: CGPoint?
     private var isAgentDrivingPointer: Bool = false
     private var agentPointerGraceUntil: Date = .distantPast
+    private var isAgentSendingKeystrokes: Bool = false
+    private var agentKeystrokeGraceUntil: Date = .distantPast
 
     init() {
         self.settings = AppSettings.load()
@@ -155,78 +167,268 @@ final class AgentController: ObservableObject {
                 dropCallout = ""
             }
         } else {
+            if showHUDTextInput {
+                showHUDTextInput = false
+                onHUDTextInputChanged?(false)
+            }
             isMicMuted = false
             continuousVoiceSessionActive = settings.liveVoiceMode
             dropState = .listening
             dropCallout = isRunning ? "Listening to steer…" : "Listening… speak now"
-            voice.startListening(autoSubmitOnSilence: true)
+            voice.startListening(
+                autoSubmitOnSilence: true,
+                contextualStrings: buildSpeechVocabulary(),
+                localeIdentifier: settings.speechLocaleIdentifier,
+                enableVoiceIsolation: settings.enableVoiceIsolation,
+                sttBackend: settings.sttBackend,
+                whisperLocalPort: settings.whisperLocalPort
+            )
         }
     }
 
+    private func buildSpeechVocabulary() -> [String] {
+        var vocab = ["Direct", "oMLX", "VS Code", "Cursor", "Terminal", "Safari", "Google Chrome", "Finder", "ChatGPT", "Claude", "GitHub", "WhatsApp", "Xcode", "backend", "frontend", "clear marks", "dry run", "guide mode", "drive mode", "scroll down", "scroll up", "next tab", "previous tab", "new session"]
+        vocab.append(contentsOf: runningApps.map { $0.name })
+        vocab.append(contentsOf: lastScreenContextTerms)
+        return vocab
+    }
+
+    private func updateScreenContextTerms(from snapshot: ScreenSnapshot) {
+        var terms: [String] = []
+        for win in snapshot.visibleWindows.prefix(15) {
+            terms.append(win.ownerName)
+            for token in win.title.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "-" && $0 != "_" }) where token.count >= 4 {
+                terms.append(String(token))
+            }
+        }
+        for line in snapshot.ocrLines.prefix(35) {
+            let trimmed = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.count >= 3 && trimmed.count <= 28 { terms.append(trimmed) }
+        }
+        lastScreenContextTerms = Array(Set(terms)).prefix(80).map { $0 }
+    }
+
+    func toggleHUDTextInput() {
+        showHUDTextInput.toggle()
+        if showHUDTextInput {
+            continuousVoiceSessionActive = false
+            if voice.isListening {
+                voice.stopListening(submit: false)
+            }
+        }
+        onHUDTextInputChanged?(showHUDTextInput)
+    }
+
+    func submitHUDText() {
+        let text = hudDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        hudDraftText = ""
+        steerOrStartTask(text)
+    }
+
     private func scheduleContinuousListeningResume(delaySeconds: Double) {
-        guard continuousVoiceSessionActive, settings.liveVoiceMode, !isMicMuted else { return }
+        guard continuousVoiceSessionActive, settings.liveVoiceMode, !isMicMuted, !showHUDTextInput else { return }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
             guard self.continuousVoiceSessionActive,
                   self.settings.liveVoiceMode,
                   !self.isMicMuted,
+                  !self.showHUDTextInput,
                   !self.voice.isListening,
                   !self.voice.isSpeaking else { return }
             self.dropState = .listening
             self.dropCallout = self.isRunning ? "Listening to steer…" : "Live listening…"
-            self.voice.startListening(autoSubmitOnSilence: true)
+            self.voice.startListening(
+                autoSubmitOnSilence: true,
+                contextualStrings: self.buildSpeechVocabulary(),
+                localeIdentifier: self.settings.speechLocaleIdentifier,
+                enableVoiceIsolation: self.settings.enableVoiceIsolation,
+                sttBackend: self.settings.sttBackend,
+                whisperLocalPort: self.settings.whisperLocalPort
+            )
         }
     }
 
     // MARK: - Mid-Task Steering OR New Task (Skydive-style Live Collaboration)
 
     func steerOrStartTask(_ rawInput: String, overrideMode: AgentMode? = nil) {
-        let text = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-
-        let lower = text.lowercased()
-        if lower == "stop" || lower == "cancel" {
-            stopTask(reason: "Stopped by voice/text command")
+        let raw = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        guard FastDecisionGate.isSpeechForAgent(raw) else {
             promptText = ""
-            return
-        }
-        if lower == "clear marks" || lower == "clear annotations" || lower == "clear drawings" {
-            clearAnnotations()
-            promptText = ""
-            return
-        }
-        if let hex = parseColorChangeCommand(lower) {
-            settings.annotationColorHex = hex
-            settings.replyBgColorHex = hex
-            onScreenReplyText = "Updated overlay color."
-            promptText = ""
+            scheduleContinuousListeningResume(delaySeconds: 0.35)
             return
         }
 
-        // If already running a task, steer it live instead of restarting!
-        if isRunning && overrideMode == nil {
-            steeringNotes.append(text)
-            promptText = ""
-            steps.append(StepLogEntry(title: "Steered: “\(text)”", detail: "Injected live into next step", status: .completed))
-            dropCallout = "Steering: \(text)"
-            return
-        }
+        let intent = understanding.understand(
+            raw,
+            runningAppNames: runningApps.map { $0.name },
+            screenContextTerms: lastScreenContextTerms,
+            hasRunningApp: { [weak self] name in self?.executor.hasRunningApp(named: name) ?? false }
+        )
 
-        startTask(text, overrideMode: overrideMode)
+        switch intent {
+        case .ignoreNoise:
+            promptText = ""
+            scheduleContinuousListeningResume(delaySeconds: 0.35)
+            return
+
+        case .control(let cmd):
+            promptText = ""
+            applyControlCommand(cmd)
+            return
+
+        case .instantAction(let action, let cleaned):
+            if isRunning && overrideMode == nil {
+                steeringNotes.append(cleaned)
+                promptText = ""
+                steps.append(StepLogEntry(title: "Steered: “\(cleaned)”", detail: "Injected live into next step", status: .completed))
+                dropCallout = "Steering: \(cleaned)"
+                return
+            }
+            runInstantAction(action, cleanedGoal: cleaned, overrideMode: overrideMode)
+            return
+
+        case .agentTask(let normalizedGoal, let intentHint, let suggestedMode):
+            if isRunning && overrideMode == nil {
+                steeringNotes.append(normalizedGoal)
+                promptText = ""
+                steps.append(StepLogEntry(title: "Steered: “\(normalizedGoal)”", detail: "Injected live into next step", status: .completed))
+                dropCallout = "Steering: \(normalizedGoal)"
+                return
+            }
+            currentIntentHint = intentHint
+            startTask(normalizedGoal, overrideMode: overrideMode ?? suggestedMode)
+        }
     }
 
-    private func parseColorChangeCommand(_ lower: String) -> String? {
-        guard lower.contains("color") || lower.contains("colour") else { return nil }
-        let palette: [String: String] = [
-            "blue": "#2563EB", "cyan": "#0891B2", "teal": "#0D9488",
-            "green": "#16A34A", "purple": "#7C3AED", "violet": "#7C3AED",
-            "orange": "#EA580C", "red": "#DC2626", "yellow": "#CA8A04",
-            "pink": "#DB2777", "black": "#0F172A", "dark": "#0F172A"
-        ]
-        for (name, hex) in palette where lower.contains(name) {
-            return hex
+    private func applyControlCommand(_ cmd: DirectControlCommand) {
+        switch cmd {
+        case .stop:
+            stopTask(reason: "Stopped by voice/text command")
+        case .clearAnnotations:
+            clearAnnotations()
+        case .resetConversation:
+            conversationTurns.removeAll()
+            steps.removeAll()
+            lastExecutedAction = nil
+            onScreenReplyText = "Started a fresh conversation session."
+        case .repeatLastAction:
+            if let last = lastExecutedAction {
+                runInstantAction(last, cleanedGoal: "again (\(last.shortLabel))", overrideMode: nil)
+            } else {
+                onScreenReplyText = "Nothing to repeat yet."
+            }
+        case .setMode(let mode):
+            settings.mode = mode
+            onScreenReplyText = "Switched to \(mode.rawValue) mode."
+        case .setMouseSpeed(let speed):
+            settings.mouseSpeed = speed
+            onScreenReplyText = "Mouse speed set to \(speed.rawValue)."
+        case .setInferenceSpeed(let speed):
+            settings.inferenceSpeed = speed
+            onScreenReplyText = "Response speed set to \(speed.rawValue)."
+        case .setSpeakReplies(let enabled):
+            settings.speakReplies = enabled
+            onScreenReplyText = enabled ? "Spoken replies turned ON." : "Spoken replies muted."
+        case .setColor(let target, let name, let hex):
+            switch target {
+            case "text":
+                settings.replyTextColorHex = hex
+                onScreenReplyText = "Updated reply text color to \(name)."
+            case "background":
+                settings.replyBgColorHex = hex
+                onScreenReplyText = "Updated reply background to \(name)."
+            default:
+                settings.annotationColorHex = hex
+                settings.replyBgColorHex = hex
+                onScreenReplyText = "Updated overlay color to \(name)."
+            }
         }
-        return nil
+    }
+
+    private func runInstantAction(_ instantAction: AgentAction, cleanedGoal: String, overrideMode: AgentMode?) {
+        stopTask(reason: nil)
+        if let mode = overrideMode { settings.mode = mode }
+        activeGoal = cleanedGoal
+        promptText = ""
+        steps = [StepLogEntry(title: "Heard \"\(cleanedGoal)\"", detail: "Instant offline command", status: .completed)]
+        if instantAction.action == .clearAnnotations {
+            clearAnnotations()
+            steps.append(StepLogEntry(title: instantAction.shortLabel, detail: "Removed all visual overlays.", status: .completed))
+            recordTurn(user: cleanedGoal, assistant: "Cleared marks.")
+            finishTask(state: .done, message: "Cleared marks.")
+            return
+        }
+        Task { @MainActor in
+            let tObs = Date()
+            let snapshot = await self.capture.capture(
+                targetBundleID: self.settings.privateTargetAppBundleID,
+                excludedBundleIDs: self.settings.excludedBundleIDs,
+                includeScreenshot: false
+            )
+            let obsMs = Int(Date().timeIntervalSince(tObs) * 1000)
+            self.dropState = .working
+            self.dropCallout = instantAction.shortLabel
+            let execMode: AgentMode = (self.settings.mode == .dryRun) ? .dryRun : .drive
+            if execMode == .drive { self.onBeforeDriveAction?() }
+            self.isAgentDrivingPointer = true
+            self.isAgentSendingKeystrokes = true
+            let tDisp = Date()
+            let result = self.executor.execute(instantAction, mode: execMode, mouseSpeed: self.settings.mouseSpeed, snapshot: snapshot)
+            let dispMs = Int(Date().timeIntervalSince(tDisp) * 1000)
+            self.isAgentDrivingPointer = false
+            self.isAgentSendingKeystrokes = false
+            self.agentPointerGraceUntil = Date().addingTimeInterval(0.25)
+            self.agentKeystrokeGraceUntil = Date().addingTimeInterval(0.25)
+            let tFeed = Date()
+            switch result {
+            case .success(let detail):
+                self.lastExecutedAction = instantAction
+                self.steps.append(StepLogEntry(title: instantAction.shortLabel, detail: detail, status: .completed, isDryRun: execMode == .dryRun))
+                self.recordTurn(user: cleanedGoal, assistant: instantAction.say ?? detail)
+                if self.settings.speakReplies, let say = instantAction.say { self.voice.speak(say) }
+                let feedMs = Int(Date().timeIntervalSince(tFeed) * 1000)
+                let rec = SixClocksTelemetry.shared.record(
+                    goal: cleanedGoal, action: instantAction.shortLabel, mode: execMode.rawValue,
+                    observationMs: obsMs, transportMs: 0, inferenceMs: 0, dispatchMs: dispMs, appResponseMs: 0, feedbackMs: feedMs,
+                    persistToDisk: self.settings.enableSixClocksLogging
+                )
+                self.recentClocks.append(rec)
+                if self.recentClocks.count > 30 { self.recentClocks.removeFirst() }
+                self.finishTask(state: .done, message: detail)
+            case .failure(let err):
+                self.steps.append(StepLogEntry(title: instantAction.shortLabel, detail: err.localizedDescription, status: .failed))
+                self.finishTask(state: .error, message: err.localizedDescription)
+            }
+        }
+    }
+
+    private func recordTurn(user: String, assistant: String) {
+        conversationTurns.append(ConversationTurn(user: user, assistant: assistant))
+        if conversationTurns.count > 8 {
+            conversationTurns.removeFirst(conversationTurns.count - 8)
+        }
+    }
+
+    func parseColorChangeCommand(_ lower: String) -> (target: String, name: String, hex: String)? {
+        guard lower.contains("color") || lower.contains("colour") else { return nil }
+        let palette: [(String, String)] = [
+            ("blue", "#2563EB"), ("cyan", "#0891B2"), ("teal", "#0D9488"),
+            ("green", "#16A34A"), ("purple", "#7C3AED"), ("violet", "#7C3AED"),
+            ("orange", "#EA580C"), ("red", "#DC2626"), ("yellow", "#FACC15"),
+            ("pink", "#DB2777"), ("white", "#F8FAFC"), ("black", "#0F172A"), ("dark", "#0F172A")
+        ]
+        guard let matched = palette.first(where: { lower.contains($0.0) }) else { return nil }
+        let target: String
+        if lower.contains("text") || lower.contains("font") {
+            target = "text"
+        } else if lower.contains("background") || lower.contains("bg") {
+            target = "background"
+        } else {
+            target = "overlay"
+        }
+        return (target, matched.0, matched.1)
     }
 
     func startTask(_ rawGoal: String, overrideMode: AgentMode? = nil) {
@@ -243,6 +445,7 @@ final class AgentController: ObservableObject {
         promptText = ""
         steps = []
         elapsedSeconds = 0
+        budgetWarningShown = false
         liveFramesCaptured = 0
         isRunning = true
         statusMessage = "Working on \"\(goal)\""
@@ -251,7 +454,12 @@ final class AgentController: ObservableObject {
         // Start continuous ScreenCaptureKit live feed if screenshots are enabled
         if settings.sendScreenshots {
             let bundleID = settings.privateTargetAppBundleID
-            capture.startLiveFeed(targetBundleIDProvider: { bundleID }) { [weak self] changed, count in
+            let excluded = settings.excludedBundleIDs
+            capture.startLiveFeed(
+                targetBundleIDProvider: { bundleID },
+                excludedBundleIDsProvider: { excluded },
+                frameIntervalNs: settings.inferenceSpeed.liveFeedIntervalNs
+            ) { [weak self] changed, count in
                 Task { @MainActor in
                     guard let self = self else { return }
                     self.liveFramesCaptured = count
@@ -270,6 +478,12 @@ final class AgentController: ObservableObject {
                 guard let self = self else { return }
                 self.elapsedSeconds += 1
                 let budgetSec = max(1, self.settings.sessionBudgetMinutes) * 60
+                let warnSec = max(1, Int(Double(budgetSec) * 0.8))
+                if !self.budgetWarningShown && self.elapsedSeconds >= warnSec && self.elapsedSeconds < budgetSec {
+                    self.budgetWarningShown = true
+                    let remaining = max(1, budgetSec - self.elapsedSeconds)
+                    self.onScreenReplyText = "Session budget 80% used (\(remaining)s remaining)."
+                }
                 if self.elapsedSeconds >= budgetSec {
                     self.stopTask(reason: "Paused — reached \(self.settings.sessionBudgetMinutes)m session budget")
                 }
@@ -286,14 +500,31 @@ final class AgentController: ObservableObject {
                 return
             }
             Task { @MainActor in
-                let snapshot = await self.capture.capture(targetBundleID: self.settings.privateTargetAppBundleID, includeScreenshot: false)
+                let tObs = Date()
+                let snapshot = await self.capture.capture(
+                    targetBundleID: self.settings.privateTargetAppBundleID,
+                    excludedBundleIDs: self.settings.excludedBundleIDs,
+                    includeScreenshot: false
+                )
+                let obsMs = Int(Date().timeIntervalSince(tObs) * 1000)
                 self.dropState = .working
                 self.dropCallout = instantAction.shortLabel
-                let result = self.executor.execute(instantAction, mode: self.settings.mode == .dryRun ? .dryRun : .drive, mouseSpeed: self.settings.mouseSpeed, snapshot: snapshot)
+                let execMode: AgentMode = self.settings.mode == .dryRun ? .dryRun : .drive
+                let tDisp = Date()
+                let result = self.executor.execute(instantAction, mode: execMode, mouseSpeed: self.settings.mouseSpeed, snapshot: snapshot)
+                let dispMs = Int(Date().timeIntervalSince(tDisp) * 1000)
                 switch result {
                 case .success(let detail):
-                    self.steps.append(StepLogEntry(title: instantAction.shortLabel, detail: detail, status: .completed, isDryRun: self.settings.mode == .dryRun))
+                    self.lastExecutedAction = instantAction
+                    self.steps.append(StepLogEntry(title: instantAction.shortLabel, detail: detail, status: .completed, isDryRun: execMode == .dryRun))
                     if self.settings.speakReplies, let say = instantAction.say { self.voice.speak(say) }
+                    let rec = SixClocksTelemetry.shared.record(
+                        goal: goal, action: instantAction.shortLabel, mode: execMode.rawValue,
+                        observationMs: obsMs, transportMs: 0, inferenceMs: 0, dispatchMs: dispMs, appResponseMs: 0, feedbackMs: 0,
+                        persistToDisk: self.settings.enableSixClocksLogging
+                    )
+                    self.recentClocks.append(rec)
+                    if self.recentClocks.count > 30 { self.recentClocks.removeFirst() }
                     self.finishTask(state: .done, message: detail)
                 case .failure(let err):
                     self.steps.append(StepLogEntry(title: instantAction.shortLabel, detail: err.localizedDescription, status: .failed))
@@ -368,23 +599,98 @@ final class AgentController: ObservableObject {
 
             dropState = .thinking
             dropCallout = "Watching \(settings.privateTargetAppBundleID == nil ? "screen" : "app")…"
+            let tObs = Date()
             let snapshot = await capture.capture(
                 targetBundleID: settings.privateTargetAppBundleID,
-                includeScreenshot: settings.sendScreenshots
+                excludedBundleIDs: settings.excludedBundleIDs,
+                includeScreenshot: settings.sendScreenshots,
+                maxOCRLines: settings.inferenceSpeed.maxOCRLines
             )
+            let obsMs = Int(Date().timeIntervalSince(tObs) * 1000)
+            updateScreenContextTerms(from: snapshot)
             frameStatus = FrameStatusInfo(
                 lastChanged: snapshot.frameChanged,
                 timestamp: Date(),
                 summary: "\(snapshot.frontmostAppName) · \(snapshot.visibleWindows.count) win · \(snapshot.ocrLines.count) OCR · \(snapshot.elements.count) AX"
             )
 
+            // Optional Freefall-style line-by-line streaming command execution
+            if settings.enableStreamingCommands {
+                let tStream = Date()
+                var streamFinished = false
+                do {
+                    try await llm.streamActions(
+                        goal: goal, intentHint: currentIntentHint, mode: settings.mode,
+                        snapshot: snapshot, history: history, recentTurns: conversationTurns,
+                        steeringNotes: steeringNotes, stepIndex: stepIdx, settings: settings
+                    ) { [weak self] streamedAction in
+                        guard let self = self, !Task.isCancelled else { return false }
+                        let inferMs = Int(Date().timeIntervalSince(tStream) * 1000)
+                        if streamedAction.action == .done {
+                            let summary = streamedAction.say ?? streamedAction.reason
+                            self.steps.append(StepLogEntry(title: "Done", detail: summary, status: .completed, isDryRun: self.settings.mode == .dryRun))
+                            self.recordTurn(user: goal, assistant: summary)
+                            if self.settings.showOnScreenReplies && !summary.isEmpty { self.onScreenReplyText = summary }
+                            if self.settings.speakReplies { self.voice.speak(summary) }
+                            streamFinished = true
+                            self.finishTask(state: .done, message: summary)
+                            return false
+                        }
+                        if self.settings.requireConfirmationForRiskyActions,
+                           self.settings.mode == .background || self.settings.mode == .drive,
+                           let riskReason = self.executor.detectRiskReason(for: streamedAction, snapshot: snapshot) {
+                            let ok = await self.requestUserConfirmation(action: streamedAction, riskReason: riskReason)
+                            if !ok { streamFinished = true; self.finishTask(state: .paused, message: "Cancelled risky step."); return false }
+                        }
+                        let tDisp = Date()
+                        if self.settings.mode == .drive { self.onBeforeDriveAction?() }
+                        self.isAgentDrivingPointer = true; self.isAgentSendingKeystrokes = true
+                        let res = self.executor.execute(streamedAction, mode: self.settings.mode, mouseSpeed: self.settings.mouseSpeed, snapshot: snapshot)
+                        let dispMs = Int(Date().timeIntervalSince(tDisp) * 1000)
+                        self.isAgentDrivingPointer = false; self.isAgentSendingKeystrokes = false
+                        self.agentPointerGraceUntil = Date().addingTimeInterval(0.25)
+                        self.agentKeystrokeGraceUntil = Date().addingTimeInterval(0.25)
+                        switch res {
+                        case .success(let detail):
+                            self.lastExecutedAction = streamedAction
+                            self.steps.append(StepLogEntry(title: "Stream: \(streamedAction.shortLabel)", detail: detail, status: .completed, isDryRun: self.settings.mode == .dryRun))
+                            history.append("\(streamedAction.shortLabel) -> \(detail)")
+                            let rec = SixClocksTelemetry.shared.record(
+                                goal: goal, action: streamedAction.shortLabel, mode: self.settings.mode.rawValue,
+                                observationMs: obsMs, transportMs: 0, inferenceMs: inferMs, dispatchMs: dispMs, appResponseMs: 0, feedbackMs: 0,
+                                persistToDisk: self.settings.enableSixClocksLogging
+                            )
+                            self.recentClocks.append(rec)
+                            if self.recentClocks.count > 30 { self.recentClocks.removeFirst() }
+                            return true
+                        case .failure(let err):
+                            self.steps.append(StepLogEntry(title: streamedAction.shortLabel, detail: err.localizedDescription, status: .failed))
+                            streamFinished = true
+                            self.finishTask(state: .error, message: err.localizedDescription)
+                            return false
+                        }
+                    }
+                } catch {
+                    if Task.isCancelled { return }
+                    steps.append(StepLogEntry(title: "Stream error", detail: error.localizedDescription, status: .failed))
+                    finishTask(state: .error, message: error.localizedDescription)
+                    return
+                }
+                if streamFinished { return }
+                try? await Task.sleep(nanoseconds: settings.mouseSpeed.stepSettleNanoseconds)
+                continue
+            }
+
+            let tInfer = Date()
             let planned: AgentAction
             do {
                 planned = try await llm.planNextAction(
                     goal: goal,
+                    intentHint: currentIntentHint,
                     mode: settings.mode,
                     snapshot: snapshot,
                     history: history,
+                    recentTurns: conversationTurns,
                     steeringNotes: steeringNotes,
                     stepIndex: stepIdx,
                     settings: settings
@@ -395,12 +701,24 @@ final class AgentController: ObservableObject {
                 finishTask(state: .error, message: error.localizedDescription)
                 return
             }
+            let inferMs = Int(Date().timeIntervalSince(tInfer) * 1000)
 
             if Task.isCancelled { return }
+
+            if planned.action == .ask {
+                let question = planned.say ?? planned.reason
+                steps.append(StepLogEntry(title: "Clarifying question", detail: question, status: .completed))
+                onScreenReplyText = question
+                recordTurn(user: goal, assistant: question)
+                if settings.speakReplies { voice.speak(question) }
+                finishTask(state: .done, message: question)
+                return
+            }
 
             if planned.action == .done {
                 let summary = planned.say ?? planned.reason
                 steps.append(StepLogEntry(title: "Done", detail: summary, status: .completed, isDryRun: settings.mode == .dryRun))
+                recordTurn(user: goal, assistant: summary)
                 if settings.showOnScreenReplies && !summary.isEmpty {
                     onScreenReplyText = summary
                 }
@@ -409,9 +727,9 @@ final class AgentController: ObservableObject {
                 return
             }
 
-            // Duplicate-action loop breaker
+            // Duplicate-action loop breaker via FastDecisionGate
             let sig = "\(planned.action.rawValue)|\(planned.elementId ?? -1)|\(planned.reason)|\(planned.say ?? "")"
-            if sig == lastActionSignature {
+            if FastDecisionGate.isActionRepeated(signature: sig, lastSignature: lastActionSignature) {
                 let msg = "Stopped repeated step: \(planned.shortLabel)"
                 steps.append(StepLogEntry(title: "Completed (stopped repeat)", detail: msg, status: .completed, isDryRun: settings.mode == .dryRun))
                 finishTask(state: .done, message: msg)
@@ -497,20 +815,36 @@ final class AgentController: ObservableObject {
                 onBeforeDriveAction?()
             }
             isAgentDrivingPointer = true
+            isAgentSendingKeystrokes = true
+            let tDisp = Date()
             let execResult = executor.execute(planned, mode: settings.mode, mouseSpeed: settings.mouseSpeed, snapshot: snapshot)
+            let dispMs = Int(Date().timeIntervalSince(tDisp) * 1000)
             isAgentDrivingPointer = false
+            isAgentSendingKeystrokes = false
             agentPointerGraceUntil = Date().addingTimeInterval(0.25)
+            agentKeystrokeGraceUntil = Date().addingTimeInterval(0.25)
             if let cur = CGEvent(source: nil)?.location {
                 lastAgentMousePosition = cur
             }
+            let tFeed = Date()
             switch execResult {
             case .success(let detail):
+                lastExecutedAction = planned
                 steps[entryIndex].status = .completed
                 steps[entryIndex].detail = detail
                 history.append("\(planned.shortLabel) -> \(detail)")
                 if settings.speakReplies || settings.mode == .guide, let say = planned.say {
                     voice.speak(say)
                 }
+                let feedMs = Int(Date().timeIntervalSince(tFeed) * 1000)
+                let appMs = Int(settings.mouseSpeed.stepSettleNanoseconds / 1_000_000)
+                let rec = SixClocksTelemetry.shared.record(
+                    goal: goal, action: planned.shortLabel, mode: settings.mode.rawValue,
+                    observationMs: obsMs, transportMs: 0, inferenceMs: inferMs, dispatchMs: dispMs, appResponseMs: appMs, feedbackMs: feedMs,
+                    persistToDisk: settings.enableSixClocksLogging
+                )
+                recentClocks.append(rec)
+                if recentClocks.count > 30 { recentClocks.removeFirst() }
             case .failure(let err):
                 steps[entryIndex].status = .failed
                 steps[entryIndex].detail = err.localizedDescription
@@ -582,17 +916,25 @@ final class AgentController: ObservableObject {
 
     private func setupGlobalSafetyMonitors() {
         globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 { // Escape
-                Task { @MainActor in
-                    guard let self = self else { return }
+            Task { @MainActor in
+                guard let self = self else { return }
+                if event.keyCode == 53 { // Escape x 2 emergency stop (1.0s window)
                     let now = Date()
-                    if now.timeIntervalSince(self.lastEscPressTime) <= 0.8 {
+                    if now.timeIntervalSince(self.lastEscPressTime) <= 1.0 {
                         if self.isRunning || self.voice.isListening || self.voice.isSpeaking {
                             self.voice.stopListening(submit: false)
                             self.stopTask(reason: "Emergency stop (Esc × 2)")
                         }
                     }
                     self.lastEscPressTime = now
+                    return
+                }
+                // Physical keyboard input priority: typing pauses Drive mode immediately
+                if self.isRunning && self.settings.mode == .drive {
+                    if self.isAgentSendingKeystrokes || Date() < self.agentKeystrokeGraceUntil || self.showHUDTextInput {
+                        return
+                    }
+                    self.stopTask(reason: "Paused — you typed on the keyboard")
                 }
             }
         }
@@ -630,17 +972,56 @@ final class AgentController: ObservableObject {
                     "drop_state": self.dropState.rawValue,
                     "active_goal": self.activeGoal,
                     "annotations_count": self.annotations.count,
-                    "step_count": self.steps.count
+                    "step_count": self.steps.count,
+                    "has_accessibility": self.permissions.hasAccessibility,
+                    "has_screen_recording": self.permissions.hasScreenRecording
                 ]
             }
         }
 
         apiServer.onElementsRequest = { [weak self] in
             guard let self = self else { return [] }
-            let targetBID = await MainActor.run { self.settings.privateTargetAppBundleID }
-            let snap = await self.capture.capture(targetBundleID: targetBID, includeScreenshot: false)
+            let (targetBID, excluded) = await MainActor.run { (self.settings.privateTargetAppBundleID, self.settings.excludedBundleIDs) }
+            let snap = await self.capture.capture(targetBundleID: targetBID, excludedBundleIDs: excluded, includeScreenshot: false)
             return snap.elements.map {
                 ["id": $0.id, "role": $0.role, "title": $0.title, "x": Int($0.center.x), "y": Int($0.center.y)]
+            }
+        }
+
+        apiServer.onObserveRequest = { [weak self] in
+            guard let self = self else { return [:] }
+            let (targetBID, excluded, maxOCR) = await MainActor.run {
+                (self.settings.privateTargetAppBundleID, self.settings.excludedBundleIDs, self.settings.inferenceSpeed.maxOCRLines)
+            }
+            let snap = await self.capture.capture(targetBundleID: targetBID, excludedBundleIDs: excluded, includeScreenshot: false, maxOCRLines: maxOCR)
+            return [
+                "frontmost_app": snap.frontmostAppName,
+                "bundle_id": snap.frontmostBundleID,
+                "screen": ["width": Int(snap.screenSize.width), "height": Int(snap.screenSize.height)],
+                "windows": snap.visibleWindows.map { ["owner": $0.ownerName, "title": $0.title, "x": Int($0.x), "y": Int($0.y), "w": Int($0.width), "h": Int($0.height)] },
+                "ocr_lines": snap.ocrLines.prefix(80).map { ["text": $0.text, "x": Int($0.x), "y": Int($0.y)] },
+                "elements": snap.elements.map { ["id": $0.id, "role": $0.role, "title": $0.title, "x": Int($0.center.x), "y": Int($0.center.y)] }
+            ]
+        }
+
+        apiServer.onActRequest = { [weak self] command in
+            await MainActor.run {
+                self?.steerOrStartTask(command, overrideMode: nil)
+                return ["accepted": true, "command": command]
+            }
+        }
+
+        apiServer.onTelemetryRequest = { [weak self] in
+            await MainActor.run {
+                guard let self = self else { return [] }
+                return self.recentClocks.map {
+                    [
+                        "timestamp": $0.timestamp, "goal": $0.goal, "action": $0.action, "mode": $0.mode,
+                        "observation_ms": $0.observationMs, "transport_ms": $0.transportMs,
+                        "inference_ms": $0.inferenceMs, "dispatch_ms": $0.dispatchMs,
+                        "app_response_ms": $0.appResponseMs, "feedback_ms": $0.feedbackMs, "total_ms": $0.totalMs
+                    ]
+                }
             }
         }
 

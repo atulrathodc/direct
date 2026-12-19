@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import CoreImage
 import CryptoKit
 import ImageIO
 import ScreenCaptureKit
@@ -63,16 +64,20 @@ final class ScreenAndAXCapture {
 
     func startLiveFeed(
         targetBundleIDProvider: @escaping () -> String?,
+        excludedBundleIDsProvider: @escaping () -> [String] = { [] },
+        frameIntervalNs: UInt64 = 450_000_000,
         onFrameUpdate: @escaping (Bool, Int) -> Void
     ) {
         stopLiveFeed()
+        let interval = max(150_000_000, frameIntervalNs)
         liveFeedTask = Task.detached(priority: .utility) { [weak self] in
             var frameCount = 0
             while !Task.isCancelled {
                 guard let self = self else { return }
                 if CGPreflightScreenCaptureAccess() {
                     let bid = targetBundleIDProvider()
-                    if let cgImg = await self.captureWithScreenCaptureKit(targetBundleID: bid),
+                    let excluded = excludedBundleIDsProvider()
+                    if let cgImg = await self.captureWithScreenCaptureKit(targetBundleID: bid, excludedBundleIDs: excluded),
                        let jpeg = self.encodeJPEG(cgImage: cgImg, maxWidth: 1440, quality: 0.65) {
                         let digest = SHA256.hash(data: jpeg)
                         let h = digest.compactMap { String(format: "%02x", $0) }.joined()
@@ -86,7 +91,7 @@ final class ScreenAndAXCapture {
                         onFrameUpdate(changed, frameCount)
                     }
                 }
-                try? await Task.sleep(nanoseconds: 450_000_000) // ~2.2 fps live feed
+                try? await Task.sleep(nanoseconds: interval)
             }
         }
     }
@@ -99,15 +104,18 @@ final class ScreenAndAXCapture {
     /// Captures the current screen (via ScreenCaptureKit) + visible window list + Apple Vision OCR + redacted Accessibility tree.
     func capture(
         targetBundleID: String?,
-        includeScreenshot: Bool
+        excludedBundleIDs: [String] = [],
+        includeScreenshot: Bool,
+        maxOCRLines: Int = 85
     ) async -> ScreenSnapshot {
         let myBundleID = Bundle.main.bundleIdentifier ?? "com.direct.macos"
+        let excludedSet = Set(excludedBundleIDs + [myBundleID])
         let screenSize = await MainActor.run {
             NSScreen.main?.frame.size ?? CGSize(width: 1512, height: 982)
         }
 
         // 1. Enumerate all visible on-screen windows (works even without Accessibility!)
-        let visibleWindows = listVisibleWindows(excludingBundleID: myBundleID)
+        let visibleWindows = listVisibleWindows(excludingBundleIDs: excludedSet)
 
         // 2. Pick the real frontmost user app (never Direct itself when popover/HUD is focused)
         let targetApp: NSRunningApplication? = await MainActor.run {
@@ -156,14 +164,23 @@ final class ScreenAndAXCapture {
 
         let hasScreenPerm = CGPreflightScreenCaptureAccess()
         if hasScreenPerm {
-            let freshCG = await captureWithScreenCaptureKit(targetBundleID: targetBundleID)
+            let freshCG = await captureWithScreenCaptureKit(targetBundleID: targetBundleID, excludedBundleIDs: excludedBundleIDs)
             let cgToUse = freshCG ?? latestLiveCGImage
 
             if let cgImg = cgToUse {
-                // Run on-device Apple Vision OCR so BOTH text-only and vision models can read all screen text + coordinates
-                ocrLines = await runVisionOCR(cgImage: cgImg, screenSize: screenSize, redactedFrames: redactedFrames)
+                let frontWindowRect: CGRect? = visibleWindows.first.map {
+                    CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height)
+                }
+                // Multi-pass Retina + Canvas/3D-enhanced Vision OCR (reads WebGL / Three.js / glowing canvas labels)
+                ocrLines = await runVisionOCR(
+                    cgImage: cgImg,
+                    screenSize: screenSize,
+                    frontWindowRect: frontWindowRect,
+                    redactedFrames: redactedFrames,
+                    maxLines: maxOCRLines
+                )
 
-                if includeScreenshot, let jpeg = encodeJPEG(cgImage: cgImg, maxWidth: 1440, quality: 0.68) {
+                if includeScreenshot, let jpeg = encodeJPEG(cgImage: cgImg, maxWidth: 1600, quality: 0.78) {
                     jpegBase64 = jpeg.base64EncodedString()
                     hashInput.append(jpeg)
                 }
@@ -227,7 +244,7 @@ final class ScreenAndAXCapture {
 
     // MARK: - Visible On-Screen Window Inventory (Works Even Without Accessibility)
 
-    private func listVisibleWindows(excludingBundleID: String) -> [VisibleWindowInfo] {
+    private func listVisibleWindows(excludingBundleIDs: Set<String>) -> [VisibleWindowInfo] {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
             return []
@@ -259,7 +276,7 @@ final class ScreenAndAXCapture {
 
             let pid = pid_t((info[kCGWindowOwnerPID as String] as? Int) ?? 0)
             let bid = pidToBundle[pid] ?? ""
-            if bid == excludingBundleID { continue }
+            if !bid.isEmpty && excludingBundleIDs.contains(bid) { continue }
 
             guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any] else { continue }
             let x = (boundsDict["X"] as? Double) ?? 0
@@ -285,104 +302,208 @@ final class ScreenAndAXCapture {
         return results
     }
 
-    // MARK: - On-Device Apple Vision OCR (Neural Engine, ~60-120ms)
+    // MARK: - Multi-Pass Retina + Canvas/3D-Aware Apple Vision OCR
 
-    private func runVisionOCR(
+    private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    func runVisionOCR(
         cgImage: CGImage,
         screenSize: CGSize,
-        redactedFrames: [CGRect]
+        frontWindowRect: CGRect? = nil,
+        redactedFrames: [CGRect] = [],
+        maxLines: Int = 140
     ) async -> [ScreenTextLine] {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                let request = VNRecognizeTextRequest()
-                request.recognitionLevel = .accurate
-                request.usesLanguageCorrection = true
-                request.minimumTextHeight = 0.008
+                let fullRect = CGRect(origin: .zero, size: screenSize)
+                var merged: [ScreenTextLine] = []
 
-                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-                do {
-                    try handler.perform([request])
-                } catch {
-                    continuation.resume(returning: [])
-                    return
-                }
+                // Pass 1: Full Retina screen (small 3D labels enabled, no autocorrect mangling technical text)
+                let pass1 = Self.performVisionOCRPass(
+                    on: cgImage,
+                    regionInScreen: fullRect,
+                    redactedFrames: redactedFrames,
+                    minTextHeight: 0.003
+                )
+                Self.mergeOCRLines(pass1, into: &merged)
 
-                guard let observations = request.results else {
-                    continuation.resume(returning: [])
-                    return
-                }
-
-                var lines: [ScreenTextLine] = []
-                for obs in observations {
-                    guard let top = obs.topCandidates(1).first else { continue }
-                    let cleaned = top.string
-                        .replacingOccurrences(of: "\n", with: " ")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !cleaned.isEmpty else { continue }
-
-                    // Convert Vision normalized bottom-left coordinates to macOS top-left screen coordinates
-                    let box = obs.boundingBox
-                    let centerX = Double(box.midX) * Double(screenSize.width)
-                    let centerY = Double(1.0 - box.midY) * Double(screenSize.height)
-                    let width = Double(box.width) * Double(screenSize.width)
-                    let height = Double(box.height) * Double(screenSize.height)
-
-                    // Privacy guarantee: never emit OCR text overlapping a password field
-                    let pt = CGPoint(x: centerX, y: centerY)
-                    if redactedFrames.contains(where: { $0.insetBy(dx: -8, dy: -8).contains(pt) }) {
-                        continue
+                // Pass 2 & 3: Frontmost window viewport (WebGL / Three.js <canvas> contrast + inverted glow passes)
+                if let winRect = frontWindowRect, winRect.width >= 200, winRect.height >= 160,
+                   let cropped = Self.cropImage(cgImage, regionInScreen: winRect, screenSize: screenSize) {
+                    if let enhanced = Self.enhanceForCanvasOCR(cropped, invert: false) {
+                        let pass2 = Self.performVisionOCRPass(
+                            on: enhanced,
+                            regionInScreen: winRect,
+                            redactedFrames: redactedFrames,
+                            minTextHeight: 0.004
+                        )
+                        Self.mergeOCRLines(pass2, into: &merged)
                     }
-
-                    lines.append(ScreenTextLine(
-                        text: String(cleaned.prefix(110)),
-                        x: centerX,
-                        y: centerY,
-                        width: width,
-                        height: height
-                    ))
+                    // Inverted-luminance pass makes glowing neon/cyan/white 3D canvas labels pop as dark-on-white
+                    if let inverted = Self.enhanceForCanvasOCR(cropped, invert: true) {
+                        let pass3 = Self.performVisionOCRPass(
+                            on: inverted,
+                            regionInScreen: winRect,
+                            redactedFrames: redactedFrames,
+                            minTextHeight: 0.004
+                        )
+                        Self.mergeOCRLines(pass3, into: &merged)
+                    }
                 }
 
-                // Sort top-to-bottom (grouped into 14px rows), then left-to-right
-                lines.sort { a, b in
+                // Prioritize text inside the frontmost window first, then sort top-to-bottom, left-to-right
+                merged.sort { a, b in
+                    if let wr = frontWindowRect {
+                        let aIn = wr.contains(CGPoint(x: a.x, y: a.y))
+                        let bIn = wr.contains(CGPoint(x: b.x, y: b.y))
+                        if aIn != bIn { return aIn }
+                    }
                     let rowA = Int(a.y / 14.0)
                     let rowB = Int(b.y / 14.0)
                     if rowA != rowB { return rowA < rowB }
                     return a.x < b.x
                 }
 
-                continuation.resume(returning: Array(lines.prefix(85)))
+                continuation.resume(returning: Array(merged.prefix(max(10, maxLines))))
             }
         }
     }
 
-    // MARK: - Modern ScreenCaptureKit Capture (macOS 14+, Excludes Direct Overlay)
+    private static func performVisionOCRPass(
+        on cgImage: CGImage,
+        regionInScreen: CGRect,
+        redactedFrames: [CGRect],
+        minTextHeight: Float
+    ) -> [ScreenTextLine] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+        request.minimumTextHeight = minTextHeight
+        if #available(macOS 13.0, *) {
+            request.automaticallyDetectsLanguage = true
+        }
 
-    private func captureWithScreenCaptureKit(targetBundleID: String?) async -> CGImage? {
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            return []
+        }
+
+        guard let observations = request.results else { return [] }
+        var lines: [ScreenTextLine] = []
+        for obs in observations {
+            guard let top = obs.topCandidates(1).first else { continue }
+            let cleaned = top.string
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+
+            let box = obs.boundingBox
+            let centerX = Double(regionInScreen.origin.x) + Double(box.midX) * Double(regionInScreen.width)
+            let centerY = Double(regionInScreen.origin.y) + Double(1.0 - box.midY) * Double(regionInScreen.height)
+            let width = Double(box.width) * Double(regionInScreen.width)
+            let height = Double(box.height) * Double(regionInScreen.height)
+
+            let pt = CGPoint(x: centerX, y: centerY)
+            if redactedFrames.contains(where: { $0.insetBy(dx: -8, dy: -8).contains(pt) }) {
+                continue
+            }
+
+            lines.append(ScreenTextLine(
+                text: String(cleaned.prefix(110)),
+                x: centerX,
+                y: centerY,
+                width: width,
+                height: height
+            ))
+        }
+        return lines
+    }
+
+    private static func mergeOCRLines(_ incoming: [ScreenTextLine], into existing: inout [ScreenTextLine]) {
+        for item in incoming {
+            let low = item.text.lowercased()
+            let isDup = existing.contains { ex in
+                let dist = hypot(ex.x - item.x, ex.y - item.y)
+                if dist > 26 { return false }
+                let exLow = ex.text.lowercased()
+                return exLow == low || exLow.contains(low) || low.contains(exLow)
+            }
+            if !isDup {
+                existing.append(item)
+            }
+        }
+    }
+
+    private static func cropImage(_ cgImage: CGImage, regionInScreen: CGRect, screenSize: CGSize) -> CGImage? {
+        guard screenSize.width > 0, screenSize.height > 0 else { return nil }
+        let scaleX = CGFloat(cgImage.width) / screenSize.width
+        let scaleY = CGFloat(cgImage.height) / screenSize.height
+        let pxRect = CGRect(
+            x: max(0, regionInScreen.origin.x * scaleX),
+            y: max(0, regionInScreen.origin.y * scaleY),
+            width: min(CGFloat(cgImage.width), regionInScreen.width * scaleX),
+            height: min(CGFloat(cgImage.height), regionInScreen.height * scaleY)
+        ).integral
+        guard pxRect.width >= 64, pxRect.height >= 64 else { return nil }
+        return cgImage.cropping(to: pxRect)
+    }
+
+    /// Boosts contrast, sharpness, and optionally inverts luminance so low-contrast / neon Three.js 3D canvas text is readable.
+    private static func enhanceForCanvasOCR(_ cgImage: CGImage, invert: Bool) -> CGImage? {
+        var ci = CIImage(cgImage: cgImage)
+        if invert, let inv = CIFilter(name: "CIColorInvert") {
+            inv.setValue(ci, forKey: kCIInputImageKey)
+            if let out = inv.outputImage { ci = out }
+        }
+        if let cc = CIFilter(name: "CIColorControls") {
+            cc.setValue(ci, forKey: kCIInputImageKey)
+            cc.setValue(1.55, forKey: kCIInputContrastKey)
+            cc.setValue(0.0, forKey: kCIInputSaturationKey)
+            if let out = cc.outputImage { ci = out }
+        }
+        if let sharp = CIFilter(name: "CIUnsharpMask") {
+            sharp.setValue(ci, forKey: kCIInputImageKey)
+            sharp.setValue(1.8, forKey: kCIInputRadiusKey)
+            sharp.setValue(0.9, forKey: kCIInputIntensityKey)
+            if let out = sharp.outputImage { ci = out }
+        }
+        return sharedCIContext.createCGImage(ci, from: ci.extent)
+    }
+
+    // MARK: - Modern ScreenCaptureKit Capture (macOS 14+, Retina 2x for Crisp 3D/Canvas OCR)
+
+    private func captureWithScreenCaptureKit(targetBundleID: String?, excludedBundleIDs: [String] = []) async -> CGImage? {
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             let myBundleID = Bundle.main.bundleIdentifier ?? "com.direct.macos"
-            let directWindows = content.windows.filter { $0.owningApplication?.bundleIdentifier == myBundleID }
+            let excludedSet = Set(excludedBundleIDs + [myBundleID])
+            let hiddenWindows = content.windows.filter {
+                guard let bid = $0.owningApplication?.bundleIdentifier else { return false }
+                return excludedSet.contains(bid)
+            }
 
             let filter: SCContentFilter
             let width: Int
             let height: Int
 
-            if let bid = targetBundleID, !bid.isEmpty,
+            if let bid = targetBundleID, !bid.isEmpty, !excludedSet.contains(bid),
                let window = content.windows.first(where: { $0.owningApplication?.bundleIdentifier == bid && $0.isOnScreen && $0.frame.width > 80 }) {
                 filter = SCContentFilter(desktopIndependentWindow: window)
-                width = min(1600, max(320, Int(window.frame.width)))
+                width = min(3200, max(640, Int(window.frame.width * 2)))
                 height = Int(Double(window.frame.height) * (Double(width) / Double(max(1.0, Double(window.frame.width)))))
             } else if let display = content.displays.first {
-                filter = SCContentFilter(display: display, excludingWindows: directWindows)
-                width = min(1600, display.width)
+                filter = SCContentFilter(display: display, excludingWindows: hiddenWindows)
+                width = min(3200, max(1600, display.width * 2))
                 height = Int(Double(display.height) * (Double(width) / Double(max(1, display.width))))
             } else {
                 return nil
             }
 
             let config = SCStreamConfiguration()
-            config.width = max(320, width)
-            config.height = max(240, height)
+            config.width = max(640, width)
+            config.height = max(480, height)
             config.showsCursor = true
             config.capturesAudio = false
 

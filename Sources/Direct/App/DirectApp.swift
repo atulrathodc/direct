@@ -5,6 +5,9 @@ import Carbon
 @main
 struct DirectMain {
     static func main() {
+        if DirectCLIAndMCP.handleIfCLI(arguments: CommandLine.arguments) {
+            return
+        }
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
@@ -155,11 +158,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Virtual key 49 = Space, controlKey modifier (⌃Space)
         RegisterEventHotKey(49, UInt32(controlKey), hotKeyID, GetApplicationEventTarget(), 0, &hotKeyRef)
 
-        // Also support ⌘D inside Direct to switch between Voice and Text in the same session (Skydive-style)
+        // Also support ⌘D inside Direct to switch between Voice and HUD Text in the same session (Skydive-style)
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers?.lowercased() == "d" {
                 Task { @MainActor in
-                    self?.controller.toggleListening()
+                    self?.controller.toggleHUDTextInput()
                 }
                 return nil
             }

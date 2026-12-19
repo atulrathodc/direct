@@ -6,6 +6,7 @@ import AppKit
 final class DropOverlayController {
     private let panel: NSPanel
     private let hostingView: NSHostingView<DropCompanionView>
+    private var screenObserver: NSObjectProtocol?
 
     init(controller: AgentController) {
         let contentView = DropCompanionView(controller: controller)
@@ -26,6 +27,18 @@ final class DropOverlayController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.contentView = hostingView
         panel.orderFrontRegardless()
+
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.updateFrame() }
+        }
+    }
+
+    deinit {
+        if let obs = screenObserver { NotificationCenter.default.removeObserver(obs) }
     }
 
     func updateFrame() {
@@ -35,15 +48,19 @@ final class DropOverlayController {
     }
 }
 
-/// Skydive-style Floating Mini Session HUD (clickable Stop / Voice / Clear Marks bar).
+private final class FocusableHUDPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
+
+/// Skydive-style Floating Mini Session HUD (clickable Stop / Voice / Text / Clear Marks bar).
 @MainActor
 final class SessionHUDController {
-    private let panel: NSPanel
+    private let panel: FocusableHUDPanel
 
     init(controller: AgentController) {
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1512, height: 940)
-        let hudW: CGFloat = 380
-        let hudH: CGFloat = 120
+        let hudW: CGFloat = 430
+        let hudH: CGFloat = 165
         let rect = NSRect(
             x: screenFrame.midX - hudW / 2,
             y: screenFrame.minY + 26,
@@ -51,7 +68,7 @@ final class SessionHUDController {
             height: hudH
         )
 
-        self.panel = NSPanel(
+        self.panel = FocusableHUDPanel(
             contentRect: rect,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
@@ -65,6 +82,14 @@ final class SessionHUDController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.contentView = NSHostingView(rootView: FloatingSessionHUDView(controller: controller, voice: controller.voice))
         panel.orderFrontRegardless()
+
+        controller.onHUDTextInputChanged = { [weak self] isShowing in
+            guard let self = self else { return }
+            if isShowing {
+                NSApp.activate(ignoringOtherApps: true)
+                self.panel.makeKeyAndOrderFront(nil)
+            }
+        }
     }
 }
 
@@ -73,7 +98,13 @@ struct FloatingSessionHUDView: View {
     @ObservedObject var voice: VoiceController
 
     private var shouldShow: Bool {
-        controller.isRunning || voice.isListening || !controller.annotations.isEmpty || !controller.onScreenReplyText.isEmpty
+        controller.isRunning || voice.isListening || controller.showHUDTextInput || !controller.annotations.isEmpty || !controller.onScreenReplyText.isEmpty
+    }
+
+    private var formattedElapsed: String {
+        let mins = controller.elapsedSeconds / 60
+        let secs = controller.elapsedSeconds % 60
+        return String(format: "%d:%02d", mins, secs)
     }
 
     var body: some View {
@@ -84,7 +115,7 @@ struct FloatingSessionHUDView: View {
                         .font(.system(size: 12.5, weight: .medium, design: .rounded))
                         .foregroundStyle(Color(hex: controller.settings.replyTextColorHex) ?? .white)
                         .lineLimit(3)
-                        .frame(maxWidth: 270, alignment: .leading)
+                        .frame(maxWidth: 320, alignment: .leading)
                     Button(action: { controller.dismissOnScreenReply() }) {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 13))
@@ -96,8 +127,32 @@ struct FloatingSessionHUDView: View {
                 .padding(.vertical, 8)
                 .background(
                     RoundedRectangle(cornerRadius: 12)
-                        .fill((Color(hex: controller.settings.replyBgColorHex) ?? Color.black).opacity(0.9))
+                        .fill((Color(hex: controller.settings.replyBgColorHex) ?? Color.black).opacity(0.92))
                         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.22), lineWidth: 1))
+                )
+            }
+
+            if controller.showHUDTextInput {
+                HStack(spacing: 6) {
+                    TextField("Type to steer or ask Direct…", text: $controller.hudDraftText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.white)
+                        .onSubmit { controller.submitHUDText() }
+                    Button(action: { controller.submitHUDText() }) {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 16))
+                            .foregroundStyle(controller.hudDraftText.isEmpty ? Color.white.opacity(0.35) : Color.cyan)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(controller.hudDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(
+                    Capsule()
+                        .fill(Color.black.opacity(0.88))
+                        .overlay(Capsule().stroke(Color.cyan.opacity(0.5), lineWidth: 1))
                 )
             }
 
@@ -107,11 +162,20 @@ struct FloatingSessionHUDView: View {
                         .fill(voice.isListening ? Color.blue : (controller.isRunning ? Color.mint : Color.teal))
                         .frame(width: 8, height: 8)
 
-                    Text(voice.isListening ? "Listening…" : (controller.isRunning ? controller.activeGoal : "\(controller.annotations.count) mark(s)"))
+                    Text(voice.isListening ? "Listening…" : (controller.isRunning ? controller.activeGoal : (controller.showHUDTextInput ? "Type mode" : "\(controller.annotations.count) mark(s)")))
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
                         .frame(maxWidth: 120, alignment: .leading)
+
+                    if controller.isRunning {
+                        Text(formattedElapsed)
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(controller.budgetWarningShown ? Color.orange : Color.white.opacity(0.75))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.white.opacity(0.12), in: Capsule())
+                    }
 
                     Spacer(minLength: 4)
 
@@ -125,15 +189,25 @@ struct FloatingSessionHUDView: View {
                     .buttonStyle(.plain)
                     .help(controller.isMicMuted ? "Unmute Mic" : "Mute Mic")
 
+                    Button(action: { controller.toggleHUDTextInput() }) {
+                        Image(systemName: controller.showHUDTextInput ? "keyboard.fill" : "keyboard")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(controller.showHUDTextInput ? .cyan : .white)
+                            .padding(6)
+                            .background(Color.white.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Type in HUD (⌘D)")
+
                     Button(action: { controller.toggleListening() }) {
-                        Image(systemName: voice.isListening ? "waveform" : "bubble.left.and.text.bubble.right")
+                        Image(systemName: voice.isListening ? "waveform" : "waveform.circle")
                             .font(.system(size: 11, weight: .bold))
                             .foregroundStyle(voice.isListening ? .blue : .white)
                             .padding(6)
                             .background(Color.white.opacity(0.14), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("Switch Voice / Text (⌃Space / ⌘D)")
+                    .help("Toggle Voice (⌃Space)")
 
                     if !controller.annotations.isEmpty {
                         Button("Clear") {

@@ -74,9 +74,11 @@ final class LLMClient {
 
     func planNextAction(
         goal: String,
+        intentHint: String = "",
         mode: AgentMode,
         snapshot: ScreenSnapshot,
         history: [String],
+        recentTurns: [ConversationTurn] = [],
         steeringNotes: [String],
         stepIndex: Int,
         settings: AppSettings
@@ -86,7 +88,7 @@ final class LLMClient {
         }
 
         let systemPrompt = buildSystemPrompt(mode: mode, customInstructions: settings.customInstructions)
-        let userPrompt = buildUserPrompt(goal: goal, snapshot: snapshot, history: history, steeringNotes: steeringNotes, stepIndex: stepIndex)
+        let userPrompt = buildUserPrompt(goal: goal, intentHint: intentHint, snapshot: snapshot, history: history, recentTurns: recentTurns, steeringNotes: steeringNotes, stepIndex: stepIndex)
 
         let rawText: String
         switch settings.provider {
@@ -206,14 +208,17 @@ final class LLMClient {
         return """
         You are Direct, a real-time macOS desktop agent. \(modeNote)\(customBlock)
         Output ONLY one compact JSON object. Omit null/unused fields! Keep "reason" under 6 words.
-        Allowed actions: "click", "double_click", "right_click", "drag", "type", "key_combo", "scroll", "open_app", "quit_app", "wait", "guide", "annotate", "clear_annotations", "done".
+        Allowed actions: "click", "double_click", "right_click", "drag", "type", "key_combo", "scroll", "open_app", "quit_app", "wait", "guide", "annotate", "clear_annotations", "ask", "done".
         Fields (include only what's needed):
         {"action":"...","element_id":1,"x":100,"y":200,"end_x":300,"end_y":200,"width":120,"height":44,"annotation_kind":"circle|box|arrow|note","color":"#38BDF8","text":"...","keys":["cmd","f"],"delta_y":-6,"app_name":"Safari","reason":"short label","risky":false,"say":"optional reply"}
         Rules:
         - One atomic step per reply. Never repeat a previous step.
         - Never claim in "done" that you performed an action unless you actually executed it in a previous step.
         - To close or quit an app (like Terminal or Safari), use {"action":"quit_app","app_name":"Terminal","reason":"Quit Terminal"}.
-        - If the user is asking a question about what is on screen (e.g. counting windows, reading text/errors, summarizing), answer directly right away with {"action":"done","reason":"Answered","say":"clear answer"} using Visible Windows, On-Screen Text (OCR), and the screenshot.
+        - If the user's request is genuinely ambiguous (e.g., multiple matching windows, buttons, or recipients and you cannot tell which one), ask a brief clarifying question via {"action":"ask","reason":"Clarify target","say":"Which one did you mean?"} instead of guessing.
+        - If the user is asking a question about what is on screen (e.g. counting windows, reading text/errors, summarizing, or reading Three.js / WebGL 3D scenes and canvas labels), answer directly right away with {"action":"done","reason":"Answered","say":"clear answer"} using Visible Windows, Canvas-Enhanced OCR, and the screenshot (remember WebGL/3D canvases have no Accessibility elements, so rely on the screenshot and OCR coordinates).
+        - Resolve pronouns like "it", "that", or "the second one" using Recent Conversation History and current screen context.
+        - User input may come from live voice dictation and contain minor speech-to-text homophones or split words (e.g. "back end" = "backend", "tap" = "tab", "comb" = "Chrome"). Infer the user's clear intent from Visible Windows, OCR text, and the screenshot rather than taking misheard words literally.
         - Respect any live mid-task user steering notes immediately.
         - Set "risky":true before sending messages/emails, deleting, paying, or entering passwords.
         - When finished, return {"action":"done","reason":"Done","say":"brief summary"}.
@@ -222,8 +227,10 @@ final class LLMClient {
 
     private func buildUserPrompt(
         goal: String,
+        intentHint: String,
         snapshot: ScreenSnapshot,
         history: [String],
+        recentTurns: [ConversationTurn],
         steeringNotes: [String],
         stepIndex: Int
     ) -> String {
@@ -243,12 +250,18 @@ final class LLMClient {
             ? "(None)"
             : history.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
 
+        let convoBlock = recentTurns.isEmpty
+            ? ""
+            : "\nRecent Conversation History:\n" + recentTurns.suffix(6).map { "- User: \($0.user) -> Direct: \($0.assistant)" }.joined(separator: "\n")
+
+        let intentBlock = intentHint.isEmpty ? "" : "\nIntent Analysis: \(intentHint)"
+
         let steeringBlock = steeringNotes.isEmpty
             ? ""
             : "\nLive user steering updates (highest priority):\n" + steeringNotes.map { "- \($0)" }.joined(separator: "\n")
 
         return """
-        Goal: \(goal)\(steeringBlock)
+        Goal: \(goal)\(intentBlock)\(convoBlock)\(steeringBlock)
         Step: \(stepIndex + 1) | Front App: \(snapshot.frontmostAppName) (\(snapshot.frontmostBundleID)) | Screen: \(Int(snapshot.screenSize.width))x\(Int(snapshot.screenSize.height))
         History:
         \(historyBlock)
@@ -288,7 +301,7 @@ final class LLMClient {
         var payload: [String: Any] = [
             "model": settings.modelName,
             "temperature": 0.1,
-            "max_tokens": 4096,
+            "max_tokens": settings.inferenceSpeed.maxTokens,
             "messages": [
                 ["role": "system", "content": systemPrompt],
                 ["role": "user", "content": userContent]
@@ -309,7 +322,9 @@ final class LLMClient {
 
         let (data, resp) = try await session.data(for: req)
         let httpCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        logDebug("HTTP \(httpCode) [\(settings.modelName)]: \(String((String(data: data, encoding: .utf8) ?? "").prefix(600)))")
+        if settings.enableDebugLogging {
+            logDebug("HTTP \(httpCode) [\(settings.modelName)]: \(String((String(data: data, encoding: .utf8) ?? "").prefix(600)))")
+        }
 
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             if (http.statusCode == 400 || http.statusCode == 422) && jpegBase64 != nil {
@@ -427,7 +442,7 @@ final class LLMClient {
 
         let payload: [String: Any] = [
             "model": settings.modelName,
-            "max_tokens": 4096,
+            "max_tokens": settings.inferenceSpeed.maxTokens,
             "system": systemPrompt,
             "messages": [["role": "user", "content": blocks]]
         ]
@@ -486,7 +501,7 @@ final class LLMClient {
             "contents": [["parts": parts]],
             "generationConfig": [
                 "temperature": 0.1,
-                "maxOutputTokens": 4096,
+                "maxOutputTokens": settings.inferenceSpeed.maxTokens,
                 "responseMimeType": "application/json"
             ]
         ]
@@ -737,5 +752,172 @@ final class LLMClient {
             idx = text.index(after: idx)
         }
         return results
+    }
+
+    // MARK: - Freefall-Style Line-by-Line Streaming Commands (SSE)
+
+    func streamActions(
+        goal: String,
+        intentHint: String = "",
+        mode: AgentMode,
+        snapshot: ScreenSnapshot,
+        history: [String],
+        recentTurns: [ConversationTurn] = [],
+        steeringNotes: [String],
+        stepIndex: Int,
+        settings: AppSettings,
+        onAction: @escaping (AgentAction) async -> Bool
+    ) async throws {
+        guard settings.provider == .omlx || settings.provider == .ollama || settings.provider == .lmStudio || settings.provider == .openaiCompatible else {
+            let single = try await planNextAction(
+                goal: goal, intentHint: intentHint, mode: mode, snapshot: snapshot,
+                history: history, recentTurns: recentTurns, steeringNotes: steeringNotes,
+                stepIndex: stepIndex, settings: settings
+            )
+            _ = await onAction(single)
+            return
+        }
+
+        let base = settings.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty else { throw LLMClientError.missingEndpoint }
+        let normalized = base.hasSuffix("/") ? String(base.dropLast()) : base
+        let endpoint = normalized.hasSuffix("/chat/completions") ? normalized : "\(normalized)/chat/completions"
+        guard let url = URL(string: endpoint) else { throw LLMClientError.invalidURL(endpoint) }
+
+        let systemPrompt = """
+        You are Direct, a real-time macOS desktop agent in STREAMING COMMAND mode.
+        Emit one atomic command per line so each executes as soon as its line finishes.
+        Supported line formats:
+        - click <x> <y>
+        - double_click <x> <y>
+        - type <text>
+        - press <cmd+t>
+        - scroll <-6 or 6>
+        - open <AppName>
+        - quit <AppName>
+        - done <brief summary>
+        Or emit one compact JSON action object per line. No markdown fences or commentary.
+        """
+        let userPrompt = buildUserPrompt(
+            goal: goal, intentHint: intentHint, snapshot: snapshot, history: history,
+            recentTurns: recentTurns, steeringNotes: steeringNotes, stepIndex: stepIndex
+        )
+
+        var userContent: Any = userPrompt
+        if settings.sendScreenshots, let b64 = snapshot.jpegBase64 {
+            userContent = [
+                ["type": "text", "text": userPrompt],
+                ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(b64)"]]
+            ]
+        }
+
+        let payload: [String: Any] = [
+            "model": settings.modelName,
+            "temperature": 0.1,
+            "max_tokens": settings.inferenceSpeed.maxTokens,
+            "stream": true,
+            "messages": [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": userContent]
+            ]
+        ]
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let token = Self.normalizedToken(settings.apiKey)
+        if !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (bytes, resp) = try await session.bytes(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw LLMClientError.httpError(http.statusCode, "Streaming endpoint error")
+        }
+
+        var lineBuffer = ""
+        var emittedAny = false
+
+        for try await sseLine in bytes.lines {
+            if Task.isCancelled { return }
+            let trimmed = sseLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("data:") else { continue }
+            let jsonPart = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            if jsonPart == "[DONE]" { break }
+            guard let data = jsonPart.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let choices = obj["choices"] as? [[String: Any]],
+                  let delta = choices.first?["delta"] as? [String: Any],
+                  let content = delta["content"] as? String else { continue }
+
+            lineBuffer.append(content)
+            while let nl = lineBuffer.firstIndex(of: "\n") {
+                let completedLine = String(lineBuffer[..<nl]).trimmingCharacters(in: .whitespacesAndNewlines)
+                lineBuffer = String(lineBuffer[lineBuffer.index(after: nl)...])
+                if let action = parseStreamedCommandLine(completedLine) {
+                    emittedAny = true
+                    let shouldContinue = await onAction(action)
+                    if !shouldContinue { return }
+                }
+            }
+        }
+
+        let remainder = lineBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !remainder.isEmpty, let action = parseStreamedCommandLine(remainder) {
+            emittedAny = true
+            _ = await onAction(action)
+        }
+
+        if !emittedAny {
+            let fallback = try await planNextAction(
+                goal: goal, intentHint: intentHint, mode: mode, snapshot: snapshot,
+                history: history, recentTurns: recentTurns, steeringNotes: steeringNotes,
+                stepIndex: stepIndex, settings: settings
+            )
+            _ = await onAction(fallback)
+        }
+    }
+
+    func parseStreamedCommandLine(_ rawLine: String) -> AgentAction? {
+        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty, !line.hasPrefix("```"), !line.hasPrefix("<think>") else { return nil }
+        if line.hasPrefix("{") {
+            return decodeAction(line)
+        }
+        let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
+        guard let verb = parts.first?.lowercased() else { return nil }
+        switch verb {
+        case "click", "double_click", "right_click":
+            let coords = line.split(separator: " ").compactMap { Double($0) }
+            guard coords.count >= 2 else { return nil }
+            let act: ActionType = verb == "double_click" ? .doubleClick : (verb == "right_click" ? .rightClick : .click)
+            return AgentAction(action: act, x: coords[0], y: coords[1], reason: "Streamed \(verb)")
+        case "press":
+            guard parts.count >= 2 else { return nil }
+            let keys = parts[1].split(separator: "+").map { String($0).lowercased() }
+            return AgentAction(action: .keyCombo, keys: keys, reason: "Streamed press \(parts[1])")
+        case "type":
+            let rest = String(line.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+            guard !rest.isEmpty else { return nil }
+            let unquoted = (rest.hasPrefix("\"") && rest.hasSuffix("\"") && rest.count >= 2) ? String(rest.dropFirst().dropLast()) : rest
+            return AgentAction(action: .type, text: unquoted, reason: "Streamed type")
+        case "scroll":
+            let delta = parts.count >= 2 ? (Int(parts[1]) ?? -6) : -6
+            return AgentAction(action: .scroll, deltaY: delta, reason: "Streamed scroll")
+        case "open":
+            let app = String(line.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+            guard !app.isEmpty else { return nil }
+            return AgentAction(action: .openApp, appName: app, reason: "Streamed open \(app)")
+        case "quit":
+            let app = String(line.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+            guard !app.isEmpty else { return nil }
+            return AgentAction(action: .quitApp, appName: app, reason: "Streamed quit \(app)")
+        case "done":
+            let summary = String(line.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+            return AgentAction(action: .done, reason: "Done", say: summary.isEmpty ? "Completed." : summary)
+        default:
+            return nil
+        }
     }
 }

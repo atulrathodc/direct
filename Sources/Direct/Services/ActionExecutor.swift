@@ -9,7 +9,7 @@ enum ActionExecutionError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .accessibilityRequired:
-            return "Accessibility permission is not enabled for this Direct build — macOS blocks mouse & keyboard actions until you toggle Direct ON in System Settings → Privacy & Security → Accessibility."
+            return "Device Control / Accessibility permission is not enabled for this Direct build — toggle Direct ON in System Settings → Privacy & Security → Device Control and Data Access (or Accessibility)."
         }
     }
 }
@@ -118,6 +118,36 @@ final class ActionExecutor {
         if let x = action.x, let y = action.y {
             return CGPoint(x: x, y: y)
         }
+        // Fuzzy fallback: match label/text against Accessibility nodes and Apple Vision OCR lines
+        let candidateQuery: String? = {
+            if let t = action.text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty,
+               action.action == .click || action.action == .doubleClick || action.action == .rightClick || action.action == .annotate {
+                return t
+            }
+            return nil
+        }()
+        if let query = candidateQuery {
+            var bestPoint: CGPoint? = nil
+            var bestScore: Double = 0.68
+            for node in snapshot.elements {
+                let s = max(
+                    InputUnderstandingEngine.fuzzyScore(query: query, candidate: node.title),
+                    InputUnderstandingEngine.fuzzyScore(query: query, candidate: node.value)
+                )
+                if s > bestScore {
+                    bestScore = s
+                    bestPoint = node.center
+                }
+            }
+            for line in snapshot.ocrLines {
+                let s = InputUnderstandingEngine.fuzzyScore(query: query, candidate: line.text)
+                if s > bestScore {
+                    bestScore = s
+                    bestPoint = CGPoint(x: line.x, y: line.y)
+                }
+            }
+            if let pt = bestPoint { return pt }
+        }
         return nil
     }
 
@@ -152,7 +182,7 @@ final class ActionExecutor {
             return openApplication(named: action.appName ?? "")
         case .quitApp:
             return quitApplication(named: action.appName ?? snapshot.frontmostAppName)
-        case .wait, .guide, .annotate, .clearAnnotations, .done:
+        case .wait, .guide, .annotate, .clearAnnotations, .ask, .done:
             break
         default:
             if !AXIsProcessTrusted() {
@@ -214,7 +244,7 @@ final class ActionExecutor {
             Thread.sleep(forTimeInterval: 0.6)
             return .success("Waited.")
 
-        case .guide, .annotate, .clearAnnotations, .done:
+        case .guide, .annotate, .clearAnnotations, .ask, .done:
             return .success(action.shortLabel)
         }
     }
@@ -227,7 +257,7 @@ final class ActionExecutor {
             return openApplication(named: action.appName ?? "")
         case .quitApp:
             return quitApplication(named: action.appName ?? snapshot.frontmostAppName)
-        case .wait, .guide, .annotate, .clearAnnotations, .done:
+        case .wait, .guide, .annotate, .clearAnnotations, .ask, .done:
             break
         default:
             if !AXIsProcessTrusted() {
@@ -295,7 +325,7 @@ final class ActionExecutor {
             Thread.sleep(forTimeInterval: 0.6)
             return .success("Waited.")
 
-        case .guide, .annotate, .clearAnnotations, .done:
+        case .guide, .annotate, .clearAnnotations, .ask, .done:
             return .success(action.shortLabel)
         }
     }
@@ -345,7 +375,7 @@ final class ActionExecutor {
         return .success("Launched \(name).")
     }
 
-    private func hasRunningApp(named name: String) -> Bool {
+    func hasRunningApp(named name: String) -> Bool {
         let needle = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !needle.isEmpty else { return false }
         let myBundleID = Bundle.main.bundleIdentifier ?? "com.direct.macos"

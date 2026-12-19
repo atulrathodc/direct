@@ -96,6 +96,34 @@ enum MouseSpeed: String, CaseIterable, Identifiable, Codable {
     }
 }
 
+enum InferenceSpeed: String, CaseIterable, Identifiable, Codable {
+    case defaultSpeed = "Default"
+    case fastest = "Fastest"
+
+    var id: String { rawValue }
+
+    var maxTokens: Int {
+        switch self {
+        case .defaultSpeed: return 4096
+        case .fastest: return 1024
+        }
+    }
+
+    var liveFeedIntervalNs: UInt64 {
+        switch self {
+        case .defaultSpeed: return 450_000_000
+        case .fastest: return 220_000_000
+        }
+    }
+
+    var maxOCRLines: Int {
+        switch self {
+        case .defaultSpeed: return 140
+        case .fastest: return 80
+        }
+    }
+}
+
 // MARK: - On-Screen Visual Annotations (Skydive-style Overlay)
 
 enum AnnotationKind: String, Codable {
@@ -185,12 +213,19 @@ enum ProviderKind: String, CaseIterable, Identifiable, Codable {
 
     var supportsVisionByDefault: Bool {
         switch self {
-        case .openaiCompatible, .anthropic, .gemini, .ollama:
+        case .openaiCompatible, .anthropic, .gemini, .ollama, .omlx, .lmStudio:
             return true
-        case .omlx, .lmStudio, .demo:
+        case .demo:
             return false
         }
     }
+}
+
+enum STTBackend: String, CaseIterable, Identifiable, Codable {
+    case appleSpeech = "Apple Speech"
+    case whisperLocal = "Local Whisper (127.0.0.1)"
+
+    var id: String { rawValue }
 }
 
 // MARK: - Persistent App Settings
@@ -202,6 +237,7 @@ struct AppSettings: Codable {
     var apiKey: String = ""
     var sendScreenshots: Bool = true
     var mode: AgentMode = .drive
+    var inferenceSpeed: InferenceSpeed = .defaultSpeed
     var mouseSpeed: MouseSpeed = .normal
     var pointerTolerance: PointerTolerance = .normal
     var requireConfirmationForRiskyActions: Bool = true
@@ -219,6 +255,53 @@ struct AppSettings: Codable {
     var replyTextColorHex: String = "#F8FAFC"
     var showOnScreenReplies: Bool = true
     var sessionBudgetMinutes: Int = 15
+    var enableDebugLogging: Bool = false
+    var speechLocaleIdentifier: String = "auto"
+    var enableVoiceIsolation: Bool = true
+    var sttBackend: STTBackend = .appleSpeech
+    var whisperLocalPort: UInt16 = 8178
+    var excludedBundleIDs: [String] = []
+    var enableStreamingCommands: Bool = false
+    var enableSixClocksLogging: Bool = true
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = AppSettings()
+        provider = try c.decodeIfPresent(ProviderKind.self, forKey: .provider) ?? d.provider
+        baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? d.baseURL
+        modelName = try c.decodeIfPresent(String.self, forKey: .modelName) ?? d.modelName
+        apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? d.apiKey
+        sendScreenshots = try c.decodeIfPresent(Bool.self, forKey: .sendScreenshots) ?? d.sendScreenshots
+        mode = try c.decodeIfPresent(AgentMode.self, forKey: .mode) ?? d.mode
+        inferenceSpeed = try c.decodeIfPresent(InferenceSpeed.self, forKey: .inferenceSpeed) ?? d.inferenceSpeed
+        mouseSpeed = try c.decodeIfPresent(MouseSpeed.self, forKey: .mouseSpeed) ?? d.mouseSpeed
+        pointerTolerance = try c.decodeIfPresent(PointerTolerance.self, forKey: .pointerTolerance) ?? d.pointerTolerance
+        requireConfirmationForRiskyActions = try c.decodeIfPresent(Bool.self, forKey: .requireConfirmationForRiskyActions) ?? d.requireConfirmationForRiskyActions
+        confirmationCountdownSeconds = try c.decodeIfPresent(Int.self, forKey: .confirmationCountdownSeconds) ?? d.confirmationCountdownSeconds
+        speakReplies = try c.decodeIfPresent(Bool.self, forKey: .speakReplies) ?? d.speakReplies
+        showDropWhenIdle = try c.decodeIfPresent(Bool.self, forKey: .showDropWhenIdle) ?? d.showDropWhenIdle
+        liveVoiceMode = try c.decodeIfPresent(Bool.self, forKey: .liveVoiceMode) ?? d.liveVoiceMode
+        enableLocalAPIServer = try c.decodeIfPresent(Bool.self, forKey: .enableLocalAPIServer) ?? d.enableLocalAPIServer
+        localAPIPort = try c.decodeIfPresent(UInt16.self, forKey: .localAPIPort) ?? d.localAPIPort
+        maxStepsPerTask = try c.decodeIfPresent(Int.self, forKey: .maxStepsPerTask) ?? d.maxStepsPerTask
+        privateTargetAppBundleID = try c.decodeIfPresent(String.self, forKey: .privateTargetAppBundleID)
+        customInstructions = try c.decodeIfPresent(String.self, forKey: .customInstructions) ?? d.customInstructions
+        annotationColorHex = try c.decodeIfPresent(String.self, forKey: .annotationColorHex) ?? d.annotationColorHex
+        replyBgColorHex = try c.decodeIfPresent(String.self, forKey: .replyBgColorHex) ?? d.replyBgColorHex
+        replyTextColorHex = try c.decodeIfPresent(String.self, forKey: .replyTextColorHex) ?? d.replyTextColorHex
+        showOnScreenReplies = try c.decodeIfPresent(Bool.self, forKey: .showOnScreenReplies) ?? d.showOnScreenReplies
+        sessionBudgetMinutes = try c.decodeIfPresent(Int.self, forKey: .sessionBudgetMinutes) ?? d.sessionBudgetMinutes
+        enableDebugLogging = try c.decodeIfPresent(Bool.self, forKey: .enableDebugLogging) ?? d.enableDebugLogging
+        speechLocaleIdentifier = try c.decodeIfPresent(String.self, forKey: .speechLocaleIdentifier) ?? d.speechLocaleIdentifier
+        enableVoiceIsolation = try c.decodeIfPresent(Bool.self, forKey: .enableVoiceIsolation) ?? d.enableVoiceIsolation
+        sttBackend = try c.decodeIfPresent(STTBackend.self, forKey: .sttBackend) ?? d.sttBackend
+        whisperLocalPort = try c.decodeIfPresent(UInt16.self, forKey: .whisperLocalPort) ?? d.whisperLocalPort
+        excludedBundleIDs = try c.decodeIfPresent([String].self, forKey: .excludedBundleIDs) ?? d.excludedBundleIDs
+        enableStreamingCommands = try c.decodeIfPresent(Bool.self, forKey: .enableStreamingCommands) ?? d.enableStreamingCommands
+        enableSixClocksLogging = try c.decodeIfPresent(Bool.self, forKey: .enableSixClocksLogging) ?? d.enableSixClocksLogging
+    }
 
     static let defaultsKey = "com.direct.app.settings.v1"
 
@@ -262,6 +345,13 @@ struct UIElementNode: Identifiable, Codable {
 
 // MARK: - Structured Agent Action
 
+struct ConversationTurn: Identifiable, Equatable {
+    let id = UUID()
+    let user: String
+    let assistant: String
+    let timestamp = Date()
+}
+
 enum ActionType: String, Codable {
     case click
     case doubleClick = "double_click"
@@ -276,6 +366,7 @@ enum ActionType: String, Codable {
     case guide
     case annotate
     case clearAnnotations = "clear_annotations"
+    case ask
     case done
 }
 
@@ -396,6 +487,7 @@ struct AgentAction: Codable, Equatable {
         case "guide", "point", "explain": self.action = .guide
         case "annotate", "draw", "circle", "box", "arrow", "highlight", "note": self.action = .annotate
         case "clear_annotations", "clear_marks", "clear": self.action = .clearAnnotations
+        case "ask", "clarify", "question", "ask_user": self.action = .ask
         case "done", "finish", "finished", "complete", "completed", "stop", "none": self.action = .done
         default:
             if let parsed = ActionType(rawValue: rawAction) {
@@ -494,6 +586,7 @@ struct AgentAction: Codable, Equatable {
         case .guide: return reason.isEmpty ? "Point & explain" : reason
         case .annotate: return reason.isEmpty ? "Annotate screen" : reason
         case .clearAnnotations: return "Clear on-screen marks"
+        case .ask: return say ?? (reason.isEmpty ? "Need clarification" : reason)
         case .done: return say ?? (reason.isEmpty ? "Task finished" : reason)
         }
     }

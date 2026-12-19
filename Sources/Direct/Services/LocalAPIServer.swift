@@ -9,6 +9,9 @@ final class LocalAPIServer {
 
     var onStatusRequest: (() async -> [String: Any])?
     var onElementsRequest: (() async -> [[String: Any]])?
+    var onObserveRequest: (() async -> [String: Any])?
+    var onActRequest: ((String) async -> [String: Any])?
+    var onTelemetryRequest: (() async -> [[String: Any]])?
     var onStartTaskRequest: ((String, AgentMode?) async -> [String: Any])?
     var onStopRequest: (() async -> [String: Any])?
 
@@ -76,6 +79,23 @@ final class LocalAPIServer {
             let elements = await onElementsRequest?() ?? []
             return jsonResponse(status: 200, body: ["elements": elements])
 
+        case ("GET", "/observe"):
+            let payload = await onObserveRequest?() ?? ["error": "Observe unavailable"]
+            return jsonResponse(status: 200, body: payload)
+
+        case ("GET", "/telemetry"):
+            let records = await onTelemetryRequest?() ?? []
+            return jsonResponse(status: 200, body: ["records": records])
+
+        case ("POST", "/act"):
+            guard let data = bodyString.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let command = obj["command"] as? String, !command.trimmingCharacters(in: .whitespaces).isEmpty else {
+                return jsonResponse(status: 400, body: ["error": "Expected JSON body with non-empty 'command' field"])
+            }
+            let payload = await onActRequest?(command) ?? ["accepted": false]
+            return jsonResponse(status: 200, body: payload)
+
         case ("POST", "/stop"):
             let payload = await onStopRequest?() ?? ["stopped": true]
             return jsonResponse(status: 200, body: payload)
@@ -94,7 +114,10 @@ final class LocalAPIServer {
             return jsonResponse(status: 202, body: payload)
 
         default:
-            return jsonResponse(status: 404, body: ["error": "Not found", "endpoints": ["GET /health", "GET /status", "GET /screen/elements", "POST /tasks", "POST /stop"]])
+            return jsonResponse(status: 404, body: [
+                "error": "Not found",
+                "endpoints": ["GET /health", "GET /status", "GET /observe", "GET /screen/elements", "GET /telemetry", "POST /act", "POST /tasks", "POST /stop"]
+            ])
         }
     }
 
