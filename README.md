@@ -35,3 +35,4 @@ Open **Direct → Settings (gear icon) → Permissions** to grant:
 2. **Screen Recording** (required for vision screenshots)
 3. **Microphone & Speech Recognition** (required for `⌃Space` voice commands)
 # direct
+# direct
